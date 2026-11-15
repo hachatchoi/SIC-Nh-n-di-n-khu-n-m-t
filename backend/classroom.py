@@ -534,6 +534,51 @@ def recognize(class_id: int, image: UploadFile = File(...), session_id: int | No
     return record_attendance(student_id, "face", similarity, session_id)
 
 
+@router.post("/classes/{class_id}/recognize-bulk")
+def recognize_bulk(class_id: int, image: UploadFile = File(...), session_id: int | None = None):
+    """Recognize every detected face and record each matched student once per session."""
+    if session_id is None:
+        raise HTTPException(400, 'Hãy chọn buổi học trước khi điểm danh.')
+    with database() as db:
+        require_class(db, class_id)
+        require_session(db, session_id, class_id, writable=True)
+        students = db.execute("""SELECT s.id,s.name,s.code,s.embedding FROM students s
+            JOIN enrollments e ON e.student_id=s.id WHERE e.class_id=? AND e.enrolled_on<=?""",
+            (class_id,today())).fetchall()
+    if not students:
+        raise HTTPException(400, "Lớp chưa có học sinh. Hãy thêm học sinh trước.")
+    raw = image.file.read(10 * 1024 * 1024 + 1)
+    if not raw or len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(400, "Ảnh phải có dung lượng từ 1 byte đến 10 MB.")
+    frame = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(400, "Không đọc được ảnh. Hãy chụp lại.")
+    height, width = frame.shape[:2]
+    if max(height, width) > 1600:
+        frame = cv2.resize(frame, (round(width * 1600 / max(height, width)),
+                                    round(height * 1600 / max(height, width))))
+    with AI_LOCK:
+        faces = detect_faces(frame)
+        vectors = [np.asarray(embed_face(frame, face), dtype=np.float32) for face in faces]
+    if not vectors:
+        return {"faces": 0, "results": [], "success": 0, "duplicate": 0, "unknown": 0}
+    vectors = [v / max(float(np.linalg.norm(v)), 1e-12) for v in vectors]
+    results = []
+    for vector in vectors:
+        similarity, student_id, name, code = max(
+            (float(np.dot(vector, np.asarray(json.loads(s['embedding']), dtype=np.float32))),
+             s['id'], s['name'], s['code']) for s in students)
+        if similarity < 0.70:
+            results.append({"status": "unknown", "similarity": similarity})
+            continue
+        outcome = record_attendance(student_id, "face", similarity, session_id)
+        results.append({**outcome, "student": {"id": student_id, "name": name, "code": code}})
+    return {"faces": len(vectors), "results": results,
+            "success": sum(r['status'] == 'success' for r in results),
+            "duplicate": sum(r['status'] == 'duplicate' for r in results),
+            "unknown": sum(r['status'] == 'unknown' for r in results)}
+
+
 @router.get("/classes/{class_id}/export")
 def export(class_id: int, day: date | None = None, session_id: int | None = None):
     selected = day.isoformat() if day else today()

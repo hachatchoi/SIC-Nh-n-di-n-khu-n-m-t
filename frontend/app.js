@@ -21,7 +21,7 @@ function icon(name) { return `<svg viewBox="0 0 24 24" aria-hidden="true">${path
 $$('[data-icon]').forEach(el => el.innerHTML = icon(el.dataset.icon));
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const initials = name => name.trim().split(/\s+/).slice(-2).map(s => s[0]).join('').toUpperCase();
-const state = { user: null, teachers: [], classes: [], students: [], classId: null, view: 'attendance', filter: 'all', today: '', stream: null, loading: false, rosterRequest: 0, recognizing: false, sessions: [], sessionId: null, sessionKey: '' };
+const state = { user: null, teachers: [], classes: [], students: [], classId: null, view: 'attendance', filter: 'all', today: '', stream: null, scanTimer: null, loading: false, rosterRequest: 0, recognizing: false, sessions: [], sessionId: null, sessionKey: '' };
 let toastTimer;
 let loginRecovery = null;
 function toast(message) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('#toast').hidden = true, 4500); }
@@ -214,6 +214,7 @@ document.addEventListener('click', async event => {
 $('#export').onclick = () => { if (state.classId) window.location.href = `/api/classes/${state.classId}/export?${rosterQuery()}`; };
 function resultMessage(message, type = '') { const el = $('#recognition-result'); el.className = 'recognition-result ' + type; el.textContent = message; }
 function stopCamera() {
+  clearInterval(state.scanTimer); state.scanTimer = null;
   state.stream?.getTracks().forEach(track => track.stop()); state.stream = null;
   const video = $('#camera'); video.srcObject = null; video.hidden = true;
   $('#camera-empty').hidden = false; $('#camera-corners').hidden = true; $('#capture').hidden = true;
@@ -227,9 +228,10 @@ $('#camera-toggle').onclick = async () => {
     const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user', width:{ideal:1280}, height:{ideal:720}}, audio:false});
     if (state.view !== 'attendance') { stream.getTracks().forEach(track => track.stop()); return; }
     state.stream = stream; $('#camera').srcObject = stream; await $('#camera').play(); $('#camera').hidden = false;
-    $('#camera-empty').hidden = true; $('#camera-corners').hidden = false; $('#capture').hidden = false;
+    $('#camera-empty').hidden = true; $('#camera-corners').hidden = true; $('#capture').hidden = true;
     $('#camera-toggle').innerHTML = icon('camera') + 'Tắt camera'; $('#camera-status').textContent = 'CAMERA ĐANG BẬT';
-    resultMessage('Đặt toàn bộ khuôn mặt trong vòng, sau đó bấm Chụp & điểm danh.');
+    resultMessage('Đưa mọi người vào khung hình. Hệ thống sẽ tự quét sau mỗi 3 giây.');
+    state.scanTimer = setInterval(captureAttendanceFrame, 3000);
   } catch(error) { stopCamera(); resultMessage(error.name === 'NotAllowedError' ? 'Bạn chưa cho phép camera. Hãy cấp quyền camera trên trình duyệt để điểm danh.' : error.name === 'NotFoundError' ? 'Không tìm thấy webcam. Hãy kết nối camera để điểm danh.' : error.name === 'NotReadableError' ? 'Camera đang được ứng dụng khác sử dụng. Hãy đóng ứng dụng đó và thử lại.' : error.message, 'error'); }
   finally { $('#camera-toggle').disabled = !state.classId; }
 };
@@ -243,9 +245,13 @@ async function recognize(file) {
   resultMessage('Đang nhận diện khuôn mặt, vui lòng chờ…');
   const data = new FormData(); data.append('image', file, file.name || 'camera.jpg');
   try {
-    const result = await api(`/classes/${classId}/recognize?session_id=${sessionId}`, {method:'POST', body:data});
-    if (result.status === 'unknown') resultMessage(result.message, 'error');
-    else { resultMessage(`${result.student.name} · ${result.student.code} — ${result.status === 'duplicate' ? 'Đã điểm danh buổi này lúc' : 'Có mặt lúc'} ${result.time}`, 'success'); await loadRoster(); }
+    const result = await api(`/classes/${classId}/recognize-bulk?session_id=${sessionId}`, {method:'POST', body:data});
+    if (!result.faces) { resultMessage('Chưa thấy khuôn mặt. Đang tiếp tục quét tự động…'); return; }
+    const recognized = result.results.filter(item => item.student);
+    const people = [...new Map(recognized.map(item => [item.student.id, item.student])).values()];
+    const summary = `Đã quét ${result.faces} khuôn mặt: ${result.success} mới điểm danh, ${result.duplicate} đã điểm danh, ${result.unknown} chưa nhận diện.`;
+    resultMessage(people.length ? `${summary} ${people.map(student => `${student.name} (${student.code})`).join(', ')}` : summary, result.unknown && !recognized.length ? 'error' : 'success');
+    if (result.success || result.duplicate) await loadRoster();
   } catch(error) { resultMessage(error.message, 'error'); }
   finally { state.recognizing = false; ['#capture','#camera-toggle','#class-select','#session-select','#toggle-session','#new-session','#refresh-sessions'].forEach(s => $(s).disabled = false); renderClass(); renderSession(); }
 }
@@ -255,18 +261,19 @@ function attendanceCrop(videoWidth, videoHeight, viewWidth, viewHeight) {
   const width = viewWidth / scale, height = viewHeight / scale;
   return { x: (videoWidth - width) / 2, y: (videoHeight - height) / 2, width, height };
 }
-$('#capture').onclick = () => {
+function captureAttendanceFrame() {
+  if (!state.stream || state.recognizing) return;
+  if (!currentSession()?.can_attend) { resultMessage('Hãy chọn buổi đang mở và trong khung giờ để điểm danh.', 'error'); return; }
   const video = $('#camera');
-  if (!video.videoWidth || video.readyState < 2) return resultMessage('Camera chưa sẵn sàng. Vui lòng thử lại.', 'error');
+  if (!video.videoWidth || video.readyState < 2) return;
   const bounds = video.getBoundingClientRect();
   if (!bounds.width || !bounds.height) return;
   const crop = attendanceCrop(video.videoWidth, video.videoHeight, bounds.width, bounds.height);
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(crop.width); canvas.height = Math.round(crop.height);
   canvas.getContext('2d').drawImage(video, crop.x, crop.y, crop.width, crop.height, 0, 0, canvas.width, canvas.height);
-  // Preview is mirrored; the centered ellipse is symmetric so its region is unchanged.
   canvas.toBlob(blob => recognize(blob), 'image/jpeg', .9);
-};
+}
 const enrollment = { mode: 'camera', stream: null, photo: null, url: null, request: 0 };
 function stopEnrollmentCamera() {
   enrollment.request++;
